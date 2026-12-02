@@ -1996,6 +1996,7 @@ function render() {
   if (S.rota === "admin" && pedida !== "admin") editor.aoSair();
   S.rotaAnterior = S.rota; S.rota = pedida;
   const tipo = ehAula ? "aula" : pedida;
+  document.body.dataset.rota = tipo;
 
   /* No modo contínuo, home, aulas e guia moram num só documento: só rolamos até a seção. */
   if (S.ajustes.navigationMode === "scroll" && COM_INDICE.has(tipo)) {
@@ -2407,10 +2408,66 @@ function criarEditorIDE(textarea, mode, options = {}) {
 const python = (() => {
   const URL_PYODIDE = "https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js";
   const BLOQUEIOS = [/__import__/, /importlib/, /^\s*(import|from)\s+(os|sys|subprocess|socket|ctypes|shutil|pathlib|js|pyodide|asyncio|threading|multiprocessing)\b/m, /\bopen\s*\(/, /\beval\s*\(/, /\bexec\s*\(/, /\bcompile\s*\(/, /while\s+True\s*:/, /while\s+1\s*:/];
+  /* Auxiliar em Python: roda o código do aluno e depois os testes, um por um, com mensagens legíveis. */
+  const HELPER_PY = String.raw`
+import ast, json
+
+def _linha_erro(e, nome):
+    ln = None
+    tb = e.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == nome:
+            ln = tb.tb_lineno
+        tb = tb.tb_next
+    return ln
+
+def _rodar(codigo, testes, ns):
+    try:
+        exec(compile(codigo, "<seu_codigo>", "exec"), ns)
+    except SyntaxError as e:
+        txt = ("\n    " + e.text.strip()) if e.text else ""
+        return json.dumps({"ok": False, "msg": "Erro de sintaxe na linha " + str(e.lineno) + ": " + str(e.msg) + txt})
+    except BaseException as e:
+        ln = _linha_erro(e, "<seu_codigo>")
+        linhas = codigo.splitlines()
+        trecho = ("\n    " + linhas[ln - 1].strip()) if ln and 0 < ln <= len(linhas) else ""
+        onde = (" (linha " + str(ln) + ")") if ln else ""
+        return json.dumps({"ok": False, "msg": "Erro no seu código" + onde + ": " + type(e).__name__ + ": " + str(e) + trecho})
+    if not testes.strip():
+        return json.dumps({"ok": True})
+    try:
+        arvore = ast.parse(testes)
+    except SyntaxError:
+        return json.dumps({"ok": False, "msg": "Os testes deste exercício estão inválidos."})
+    passou = 0
+    for no in arvore.body:
+        try:
+            exec(compile(ast.Module([no], []), "<testes>", "exec"), ns)
+            if isinstance(no, ast.Assert):
+                passou += 1
+        except AssertionError as e:
+            msg = str(e) if e.args else "A verificação falhou"
+            det = ""
+            if isinstance(no, ast.Assert):
+                try:
+                    det += "\n    Condição esperada: " + ast.unparse(no.test)
+                    if isinstance(no.test, ast.Compare):
+                        obtido = eval(compile(ast.Expression(no.test.left), "<testes>", "eval"), ns)
+                        det += "\n    Seu código devolveu: " + repr(obtido)[:200]
+                except BaseException:
+                    pass
+            return json.dumps({"ok": False, "msg": "Teste " + str(passou + 1) + " falhou: " + msg + det})
+        except BaseException as e:
+            return json.dumps({"ok": False, "msg": "Seu código quebrou ao rodar o teste: " + type(e).__name__ + ": " + str(e) + "\n    Confira se você definiu exatamente o que o exercício pede (nomes e parâmetros)."})
+    return json.dumps({"ok": True, "passou": passou})
+
+_rodar
+`;
   const CODIGO_WORKER = `
-    let py = null;
+    let py = null, rodar = null;
     self.onmessage = async (e) => {
-      const { codigo, linhas, pandas, testes, url } = e.data;
+      const { codigo, linhas, pandas, testes, url, helper, vars } = e.data;
+      let out = "";
       try {
         if (!py) {
           const f = self.fetch.bind(self);
@@ -2423,19 +2480,20 @@ const python = (() => {
         self.fetch = () => Promise.reject(new Error("rede bloqueada"));
         self.XMLHttpRequest = undefined; self.WebSocket = undefined; self.EventSource = undefined;
         self.postMessage({ fase: "pronto" });
-        let out = "";
         py.setStdout({ batched: (s) => { out += s + "\\n"; } });
         py.setStderr({ batched: (s) => { out += s + "\\n"; } });
+        if (!rodar) rodar = py.runPython(helper);
         const ns = py.globals.get("dict")();
         if (linhas) ns.set("rows", py.toPy(linhas));
-        await py.runPythonAsync(codigo, { globals: ns });
-        if (testes && testes.trim()) await py.runPythonAsync(testes, { globals: ns });
+        if (vars) for (const k of Object.keys(vars)) ns.set(k, py.toPy(vars[k]));
+        const r = JSON.parse(rodar(codigo, testes || "", ns));
+        if (!r.ok) { self.postMessage({ fase: "erro", saida: out + (out && !out.endsWith("\\n") ? "\\n" : "") + "✗ " + r.msg }); return; }
         let tabela = null;
         if (ns.has("df")) {
-          try { const raw = await py.runPythonAsync("df.head(200).to_json(orient='split', date_format='iso')", { globals: ns }); tabela = JSON.parse(raw); } catch (_) {}
+          try { const raw = await py.runPythonAsync("df.head(500).to_json(orient='split', date_format='iso')", { globals: ns }); tabela = JSON.parse(raw); } catch (_) {}
         }
         self.postMessage({ fase: "fim", saida: out, tabela, testes: !!(testes && testes.trim()) });
-      } catch (err) { self.postMessage({ fase: "erro", saida: String((err && err.message) || err).slice(-1000) }); }
+      } catch (err) { self.postMessage({ fase: "erro", saida: (out ? out + "\\n" : "") + "✗ " + String((err && err.message) || err).slice(-800) }); }
     };`;
   let worker = null, ocupado = false;
   function novoWorker() {
@@ -2443,7 +2501,7 @@ const python = (() => {
     const w = new Worker(url); setTimeout(() => URL.revokeObjectURL(url), 1000); return w;
   }
   /* O runtime fica aquecido entre execuções; cada execução usa um namespace novo. */
-  function executar(codigo, { linhas = null, pandas = false, testes = "", limite = 8000, tempo = 10000, aoEstado = () => {} } = {}) {
+  function executar(codigo, { linhas = null, vars = null, pandas = false, testes = "", limite = 8000, tempo = 10000, aoEstado = () => {} } = {}) {
     codigo = String(codigo || "");
     if (!codigo.trim()) return Promise.resolve({ ok: false, saida: "Escreva algum código antes de executar." });
     if (codigo.length > limite) return Promise.resolve({ ok: false, saida: "Limite: " + limite.toLocaleString("pt-BR") + " caracteres." });
@@ -2468,7 +2526,7 @@ const python = (() => {
         else fim(false, m.saida);
       };
       worker.onerror = (e) => fim(false, "Falha no ambiente Python: " + (e.message || "erro desconhecido"), true);
-      worker.postMessage({ codigo, linhas, pandas, testes, url: URL_PYODIDE });
+      worker.postMessage({ codigo, linhas, vars, pandas, testes, url: URL_PYODIDE, helper: HELPER_PY });
     });
   }
   return { executar };
@@ -2795,85 +2853,378 @@ function ligarMapa(raiz) {
   };
 }
 
-/* ---------- 19. Laboratório de dados sujos + IDE executável ---------- */
+/* ---------- 19. Laboratório de dados sujos: missões, IDE executável e assistente restrito ---------- */
+const sorteLab = (p) => Math.random() < p;
+const pegaLab = (a) => a[Math.floor(Math.random() * a.length)];
+const entreLab = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const embaralharLab = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const normTxtLab = (t) => String(t == null ? "" : t).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
+/* Lê números de um texto aceitando 1234.50, 1.234,50 e 1,234.50. */
+function numerosDoTexto(texto) {
+  const saida = [];
+  (String(texto || "").match(/-?\d[\d.,]*/g) || []).forEach((bruto) => {
+    const tok = bruto.replace(/[.,]+$/, ""); const p = tok.includes("."), c = tok.includes(",");
+    if (p && c) saida.push(tok.lastIndexOf(".") > tok.lastIndexOf(",") ? Number(tok.replace(/,/g, "")) : Number(tok.replace(/\./g, "").replace(",", ".")));
+    else if (c) { if (/^-?\d{1,3}(,\d{3})+$/.test(tok)) saida.push(Number(tok.replace(/,/g, ""))); saida.push(Number(tok.replace(",", "."))); }
+    else if (p) { if (/^-?\d{1,3}(\.\d{3})+$/.test(tok)) saida.push(Number(tok.replace(/\./g, ""))); saida.push(Number(tok)); }
+    else saida.push(Number(tok));
+  });
+  return saida.filter(Number.isFinite);
+}
+/* Confere se um valor esperado ({t:"num"|"txt", v}) aparece num texto de saída. */
+function achouEsperado(texto, e) {
+  if (e.t === "num") return numerosDoTexto(texto).some((n) => Math.abs(n - Number(e.v)) <= 0.011);
+  return normTxtLab(texto).includes(normTxtLab(e.v));
+}
+
 const laboratorio = (() => {
-  const COLS = ["id", "nome", "email", "cidade", "idade", "valor_pedido"];
-  const NOMES = ["Ana", "Bruno", "Carla", "Diego", "Eva", "Felipe", "Gi", "Hugo", "Iara", "João"];
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const arr2 = (x) => Math.round(x * 100) / 100;
+  const NOMES = ["Ana", "Bruno", "Carla", "Diego", "Eva", "Felipe", "Gabi", "Hugo", "Iara", "João"];
   const SOBRE = ["Silva", "Lima", "Souza", "Alves", "Costa", "Mendes", "Rocha", "Santos"];
-  const CIDADES = ["São Paulo", "sao paulo", " Rio de Janeiro", "RIO DE JANEIRO", "Belo Horizonte ", "Curitiba", "curitiba", "Recife", ""];
-  const sorte = (p) => Math.random() < p, pega = (a) => a[Math.floor(Math.random() * a.length)], entre = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
-  let linhas = [], originalLinhas = [], sqlDb = null, sqlReady = false, pythonResultado = null, editores = {};
-  function gerar() {
-    const n = entre(10, 16), out = [];
-    for (let i = 0; i < n; i++) {
-      const pn = pega(NOMES), sn = pega(SOBRE);
-      const id = i > 0 && sorte(0.16) ? out[0][0] : String(100 + entre(0, n + 3));
-      let nome = pn + " " + sn; if (sorte(0.25)) nome = "  " + nome + " "; if (sorte(0.1)) nome = null;
-      let email = (sorte(0.5) ? pn + "." + sn : pn + sn).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "") + (sorte(0.2) ? "@email" : "@email.com"); if (sorte(0.12)) email = null;
-      const idade = sorte(0.16) ? "" : sorte(0.12) ? "trinta" : String(entre(18, 72));
-      let valor = sorte(0.2) ? "R$ " + entre(10, 999) : (Math.random() * 1000).toFixed(2); if (sorte(0.15)) valor = null;
-      out.push([id, nome, email, pega(CIDADES), idade, valor]);
+  const dataAleat = (a0 = 2025, a1 = 2026) => { const y = entreLab(a0, a1); return y + "-" + pad2(entreLab(1, y === 2026 ? 11 : 12)) + "-" + pad2(entreLab(1, 28)); };
+  const nomesUnicos = (n) => { const s = new Set(); while (s.size < n) s.add(pegaLab(NOMES) + " " + pegaLab(SOBRE)); return [...s]; };
+  const semAcento = (t) => String(t).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, ".");
+  const agrupa = (lista, kf, vf) => { const m = new Map(); lista.forEach((r) => m.set(kf(r), (m.get(kf(r)) || 0) + vf(r))); return [...m.entries()].sort((a, b) => b[1] - a[1]); };
+  /* Líder só vale se não houver empate (a resposta precisa ser única). */
+  const lider = (g, menor) => { const s = menor ? g.slice().reverse() : g; return s.length && (s.length === 1 || Math.abs(s[0][1] - s[1][1]) > 0.011) ? s[0] : null; };
+  const conta = (lista, f) => lista.filter(f).length;
+
+  const COL = (n, t, extra) => Object.assign({ n, t }, extra || {});
+  const CENARIOS = [
+    { id: "pagamentos", icone: "💳", nome: "Pagamentos", tabela: "pagamentos_sujos",
+      hist: "Extrato bruto de pagamentos de uma loja online, juntando exportações de três gateways diferentes.",
+      cols: [COL("id_pagamento", "id"), COL("cliente", "nome"), COL("metodo", "cat"), COL("valor", "num", { f: "moeda" }), COL("data_pagamento", "data"), COL("status", "cat")],
+      ctx: () => ({ clientes: nomesUnicos(6) }),
+      gerar: (i, c) => ({ id_pagamento: "PG-" + (1001 + i), cliente: pegaLab(c.clientes), metodo: pegaLab(["pix", "cartao", "boleto"]), valor: entreLab(2500, 98000) / 100, data_pagamento: dataAleat(), status: pegaLab(["pago", "pago", "pago", "pendente", "cancelado"]) }),
+      obj: [
+        { id: "maior-valor", tipo: "limpar_responder", titulo: "Maior pagamento de 2026", enunciado: "Limpe a tabela e imprima (print) o maior valor pago em 2026. Considere apenas pagamentos com status 'pago'.", dica: "Depois de limpar, filtre status == 'pago' e o ano da data_pagamento (já em AAAA-MM-DD) antes de pegar o máximo.",
+          calc: (t) => { const v = t.filter((r) => r.status === "pago" && r.data_pagamento.startsWith("2026")); if (!v.length) return null; const m = Math.max(...v.map((r) => r.valor)); return conta(v, (r) => r.valor === m) > 1 ? null : { esperados: [{ t: "num", v: m }], rotulo: "R$ " + m.toFixed(2) }; } },
+        { id: "top-cliente", tipo: "limpar_responder", titulo: "Cliente que mais pagou em 2026", enunciado: "Limpe a tabela e imprima o nome do cliente com o maior total pago em 2026 (status 'pago') e o valor desse total.", dica: "Agrupe por cliente (nome já padronizado, sem espaços sobrando) e some o valor numérico.",
+          calc: (t) => { const g = lider(agrupa(t.filter((r) => r.status === "pago" && r.data_pagamento.startsWith("2026")), (r) => r.cliente, (r) => r.valor)); return g ? { esperados: [{ t: "txt", v: g[0] }, { t: "num", v: arr2(g[1]) }], rotulo: g[0] + " · R$ " + arr2(g[1]).toFixed(2) } : null; } },
+        { id: "qtd-pix", tipo: "so_responder", titulo: "Quantos PIX pagos em 2026?", enunciado: "Sem precisar entregar a tabela limpa, descubra quantos pagamentos com método 'pix' e status 'pago' aconteceram em 2026 e imprima o número. Atenção: o mesmo pagamento duplicado conta uma vez só.", dica: "Os métodos vêm em maiúsculas/minúsculas variadas e as datas em dois formatos; padronize antes de contar e remova duplicatas por id_pagamento.",
+          calc: (t) => { const n = conta(t, (r) => r.metodo === "pix" && r.status === "pago" && r.data_pagamento.startsWith("2026")); return n ? { esperados: [{ t: "num", v: n }], rotulo: String(n) } : null; } },
+        { id: "silver", tipo: "so_limpar", titulo: "Preparar a camada Silver", enunciado: "Sem pergunta final: aplique todas as regras de limpeza e deixe a tabela exatamente como a camada Silver espera. Depois clique em Verificar objetivo.", dica: "Comece removendo duplicatas e linhas inválidas, depois padronize textos, números e datas." } ] },
+    { id: "vendas", icone: "🛒", nome: "Vendas da loja", tabela: "vendas_loja_sujas",
+      hist: "Pedidos de um e-commerce exportados do sistema legado, com preços digitados à mão e cidades com espaços.",
+      cols: [COL("id_pedido", "id"), COL("produto", "nome"), COL("categoria", "cat"), COL("quantidade", "int"), COL("preco_unitario", "num", { f: "moeda" }), COL("data_pedido", "data"), COL("cidade", "nome")],
+      ctx: () => ({ itens: [["Fone Bluetooth", "eletronicos"], ["Notebook Gamer", "eletronicos"], ["Camiseta Dry", "moda"], ["Jaqueta Jeans", "moda"], ["Luminária LED", "casa"], ["Panela Antiaderente", "casa"], ["Bola de Futsal", "esporte"], ["Tênis de Corrida", "esporte"]] }),
+      gerar: (i, c) => { const [p, cat] = pegaLab(c.itens); return { id_pedido: "PD-" + (2001 + i), produto: p, categoria: cat, quantidade: entreLab(1, 6), preco_unitario: entreLab(1500, 60000) / 100, data_pedido: dataAleat(), cidade: pegaLab(["São Paulo", "Rio de Janeiro", "Curitiba", "Recife", "Belo Horizonte"]) }; },
+      obj: [
+        { id: "categoria-lider", tipo: "limpar_responder", titulo: "Categoria que mais faturou", enunciado: "Limpe a tabela e imprima a categoria com a maior receita (quantidade × preco_unitario) e o valor dessa receita.", dica: "Crie a coluna receita = quantidade * preco_unitario depois de converter os tipos e some por categoria.",
+          calc: (t) => { const g = lider(agrupa(t, (r) => r.categoria, (r) => r.quantidade * r.preco_unitario)); return g ? { esperados: [{ t: "txt", v: g[0] }, { t: "num", v: arr2(g[1]) }], rotulo: g[0] + " · R$ " + arr2(g[1]).toFixed(2) } : null; } },
+        { id: "produto-top", tipo: "limpar_responder", titulo: "Produto mais vendido em unidades", enunciado: "Limpe a tabela e imprima o nome do produto com mais unidades vendidas (soma de quantidade) e o total de unidades.", dica: "Remova duplicatas por id_pedido antes de somar, senão o mesmo pedido conta duas vezes.",
+          calc: (t) => { const g = lider(agrupa(t, (r) => r.produto, (r) => r.quantidade)); return g ? { esperados: [{ t: "txt", v: g[0] }, { t: "num", v: g[1] }], rotulo: g[0] + " · " + g[1] + " un." } : null; } },
+        { id: "ticket-medio", tipo: "so_responder", titulo: "Ticket médio dos pedidos", enunciado: "Sem precisar entregar a tabela limpa, imprima o ticket médio: média de receita (quantidade × preco_unitario) por pedido, com 2 casas decimais.", dica: "Use round(valor, 2) no print. Lembre de tirar duplicatas e linhas inválidas antes da média.",
+          calc: (t) => ({ esperados: [{ t: "num", v: arr2(t.reduce((s, r) => s + r.quantidade * r.preco_unitario, 0) / t.length) }], rotulo: "R$ " + arr2(t.reduce((s, r) => s + r.quantidade * r.preco_unitario, 0) / t.length).toFixed(2) }) },
+        { id: "silver", tipo: "so_limpar", titulo: "Tabela pronta para análise", enunciado: "Aplique todas as regras de limpeza e entregue a tabela final. Depois clique em Verificar objetivo.", dica: "Quantidade vira inteiro, preço vira número e as datas ficam em AAAA-MM-DD." } ] },
+    { id: "rh", icone: "👥", nome: "Funcionários (RH)", tabela: "funcionarios_sujos",
+      hist: "Cadastro de funcionários consolidado de planilhas de três filiais, com e-mails e salários em formatos variados.",
+      cols: [COL("id_func", "id"), COL("nome", "nome"), COL("departamento", "cat"), COL("salario", "num", { f: "moeda" }), COL("data_admissao", "data"), COL("email", "email")],
+      ctx: () => ({ nomes: nomesUnicos(16) }),
+      gerar: (i, c) => { const nome = c.nomes[i % c.nomes.length]; return { id_func: "FN-" + (301 + i), nome, departamento: pegaLab(["vendas", "ti", "financeiro", "rh", "operacoes"]), salario: entreLab(280000, 1500000) / 100, data_admissao: dataAleat(2015, 2026), email: semAcento(nome) + "@empresa.com" }; },
+      obj: [
+        { id: "salario-depto", tipo: "limpar_responder", titulo: "Departamento com maior salário médio", enunciado: "Limpe a tabela e imprima o departamento com a maior média salarial e o valor dessa média (2 casas decimais).", dica: "Salário vem como '1234.50' ou 'R$ 1234,50'. Converta para número e agrupe por departamento já em minúsculas.",
+          calc: (t) => { const m = new Map(); t.forEach((r) => { const a = m.get(r.departamento) || []; a.push(r.salario); m.set(r.departamento, a); }); const g = lider([...m.entries()].map(([k, v]) => [k, v.reduce((s, x) => s + x, 0) / v.length]).sort((a, b) => b[1] - a[1])); return g ? { esperados: [{ t: "txt", v: g[0] }, { t: "num", v: arr2(g[1]) }], rotulo: g[0] + " · R$ " + arr2(g[1]).toFixed(2) } : null; } },
+        { id: "mais-antigo", tipo: "limpar_responder", titulo: "Funcionário mais antigo", enunciado: "Limpe a tabela e imprima o nome do funcionário com a menor data_admissao.", dica: "Converta data_admissao para data real (há dois formatos) antes de ordenar.",
+          calc: (t) => { const o = t.slice().sort((a, b) => a.data_admissao.localeCompare(b.data_admissao)); return o.length > 1 && o[0].data_admissao === o[1].data_admissao ? null : { esperados: [{ t: "txt", v: o[0].nome }], rotulo: o[0].nome + " (" + o[0].data_admissao + ")" }; } },
+        { id: "admitidos-2024", tipo: "so_responder", titulo: "Admissões desde 2024", enunciado: "Sem precisar entregar a tabela limpa, imprima quantos funcionários foram admitidos a partir de 01/01/2024.", dica: "Cuidado com os dois formatos de data e com funcionários repetidos pelo mesmo id_func.",
+          calc: (t) => { const n = conta(t, (r) => r.data_admissao >= "2024-01-01"); return n ? { esperados: [{ t: "num", v: n }], rotulo: String(n) } : null; } },
+        { id: "silver", tipo: "so_limpar", titulo: "Cadastro pronto para o Unity Catalog", enunciado: "Aplique todas as regras (inclusive e-mail válido em minúsculas) e entregue o cadastro limpo. Depois clique em Verificar objetivo.", dica: "E-mail válido tem @ e fica em minúsculas, sem espaços." } ] },
+    { id: "logs", icone: "🖥️", nome: "Logs de acesso", tabela: "logs_acesso_sujos",
+      hist: "Eventos de acesso de um site, coletados de vários servidores com relógios e formatos diferentes.",
+      cols: [COL("id_evento", "id"), COL("usuario", "cat"), COL("pagina", "cat"), COL("status_http", "int"), COL("tempo_ms", "int"), COL("data_evento", "data")],
+      ctx: () => ({}),
+      gerar: (i) => ({ id_evento: "EV-" + (5001 + i), usuario: pegaLab(["ana", "bruno", "carla", "diego", "eva"]), pagina: pegaLab(["/home", "/login", "/checkout", "/busca", "/perfil"]), status_http: pegaLab([200, 200, 200, 200, 301, 404, 500, 503]), tempo_ms: entreLab(40, 2500), data_evento: dataAleat() }),
+      obj: [
+        { id: "mais-erros", tipo: "limpar_responder", titulo: "Página com mais erros 5xx", enunciado: "Limpe a tabela e imprima a página com mais eventos de erro de servidor (status_http entre 500 e 599) e a quantidade desses erros.", dica: "Converta status_http para inteiro e filtre >= 500 antes de contar por página.",
+          calc: (t) => { const g = lider(agrupa(t.filter((r) => r.status_http >= 500), (r) => r.pagina, () => 1)); return g ? { esperados: [{ t: "txt", v: g[0] }, { t: "num", v: g[1] }], rotulo: g[0] + " · " + g[1] + " erros" } : null; } },
+        { id: "mais-lenta", tipo: "limpar_responder", titulo: "Página mais lenta (média)", enunciado: "Limpe a tabela e imprima a página com o maior tempo médio de resposta (tempo_ms) e essa média com 2 casas decimais.", dica: "Duplicatas distorcem a média: remova por id_evento primeiro.",
+          calc: (t) => { const m = new Map(); t.forEach((r) => { const a = m.get(r.pagina) || []; a.push(r.tempo_ms); m.set(r.pagina, a); }); const g = lider([...m.entries()].map(([k, v]) => [k, v.reduce((s, x) => s + x, 0) / v.length]).sort((a, b) => b[1] - a[1])); return g ? { esperados: [{ t: "txt", v: g[0] }, { t: "num", v: arr2(g[1]) }], rotulo: g[0] + " · " + arr2(g[1]).toFixed(2) + " ms" } : null; } },
+        { id: "qtd-404", tipo: "so_responder", titulo: "Quantos erros 404?", enunciado: "Sem precisar entregar a tabela limpa, imprima quantos eventos distintos tiveram status_http 404.", dica: "Remova duplicatas por id_evento antes de contar.",
+          calc: (t) => { const n = conta(t, (r) => r.status_http === 404); return n ? { esperados: [{ t: "num", v: n }], rotulo: String(n) } : null; } },
+        { id: "silver", tipo: "so_limpar", titulo: "Logs prontos para o Delta Lake", enunciado: "Aplique todas as regras e entregue os logs limpos. Depois clique em Verificar objetivo.", dica: "Status e tempo viram inteiros; usuário e página ficam em minúsculas." } ] },
+    { id: "escola", icone: "🎓", nome: "Notas escolares", tabela: "notas_alunos_sujas",
+      hist: "Notas lançadas por professores em planilhas diferentes, com vírgula e ponto como separador decimal.",
+      cols: [COL("id_nota", "id"), COL("aluno", "nome"), COL("turma", "cat"), COL("disciplina", "cat"), COL("nota", "num", { f: "virgula", dec: 1 }), COL("data_prova", "data")],
+      ctx: () => ({ alunos: nomesUnicos(7) }),
+      gerar: (i, c) => ({ id_nota: "NT-" + (7001 + i), aluno: pegaLab(c.alunos), turma: pegaLab(["7a", "7b", "8a"]), disciplina: pegaLab(["matematica", "portugues", "ciencias", "historia"]), nota: entreLab(0, 100) / 10, data_prova: dataAleat(2026, 2026) }),
+      obj: [
+        { id: "disciplina-media", tipo: "limpar_responder", titulo: "Disciplina com maior média", enunciado: "Limpe a tabela e imprima a disciplina com a maior nota média e essa média com 2 casas decimais.", dica: "A nota pode vir como '7,5': troque a vírgula por ponto antes de converter.",
+          calc: (t) => { const m = new Map(); t.forEach((r) => { const a = m.get(r.disciplina) || []; a.push(r.nota); m.set(r.disciplina, a); }); const g = lider([...m.entries()].map(([k, v]) => [k, v.reduce((s, x) => s + x, 0) / v.length]).sort((a, b) => b[1] - a[1])); return g ? { esperados: [{ t: "txt", v: g[0] }, { t: "num", v: arr2(g[1]) }], rotulo: g[0] + " · " + arr2(g[1]).toFixed(2) } : null; } },
+        { id: "turma-pior", tipo: "limpar_responder", titulo: "Turma com a menor média", enunciado: "Limpe a tabela e imprima a turma com a menor média geral de notas e essa média (2 casas decimais).", dica: "Turma vem com caixa variada ('7A', '7a'); padronize em minúsculas.",
+          calc: (t) => { const m = new Map(); t.forEach((r) => { const a = m.get(r.turma) || []; a.push(r.nota); m.set(r.turma, a); }); const g = lider([...m.entries()].map(([k, v]) => [k, v.reduce((s, x) => s + x, 0) / v.length]).sort((a, b) => b[1] - a[1]), true); return g ? { esperados: [{ t: "txt", v: g[0] }, { t: "num", v: arr2(g[1]) }], rotulo: g[0] + " · " + arr2(g[1]).toFixed(2) } : null; } },
+        { id: "abaixo-6", tipo: "so_responder", titulo: "Notas abaixo de 6", enunciado: "Sem precisar entregar a tabela limpa, imprima quantas notas (registros distintos) ficaram abaixo de 6,0.", dica: "Converta nota para número antes de comparar; texto compara diferente de número.",
+          calc: (t) => { const n = conta(t, (r) => r.nota < 6); return n ? { esperados: [{ t: "num", v: n }], rotulo: String(n) } : null; } },
+        { id: "silver", tipo: "so_limpar", titulo: "Boletim pronto para publicar", enunciado: "Aplique todas as regras e entregue o boletim limpo. Depois clique em Verificar objetivo.", dica: "Nota vira número com ponto decimal; data em AAAA-MM-DD." } ] },
+    { id: "estoque", icone: "📦", nome: "Estoque", tabela: "estoque_sujo",
+      hist: "Posição de estoque de três depósitos, atualizada manualmente por equipes diferentes.",
+      cols: [COL("sku", "id"), COL("produto", "nome"), COL("deposito", "cat"), COL("quantidade", "int"), COL("custo_unitario", "num", { f: "moeda" }), COL("data_entrada", "data")],
+      ctx: () => ({ itens: ["Cabo USB-C", "Mouse sem fio", "Teclado mecânico", "Monitor 24 pol", "Cadeira ergonômica", "Webcam HD", "Headset", "Hub USB", "Suporte de notebook", "Mochila", "Carregador 65W", "Pen drive 64GB"] }),
+      gerar: (i, c) => ({ sku: "SKU-" + (9001 + i), produto: pegaLab(c.itens), deposito: pegaLab(["sp", "rj", "mg"]), quantidade: entreLab(0, 60), custo_unitario: entreLab(900, 45000) / 100, data_entrada: dataAleat() }),
+      obj: [
+        { id: "deposito-valor", tipo: "limpar_responder", titulo: "Depósito com mais valor parado", enunciado: "Limpe a tabela e imprima o depósito com o maior valor em estoque (soma de quantidade × custo_unitario) e esse valor.", dica: "Valor em estoque = quantidade * custo_unitario por linha; só depois some por depósito.",
+          calc: (t) => { const g = lider(agrupa(t, (r) => r.deposito, (r) => r.quantidade * r.custo_unitario)); return g ? { esperados: [{ t: "txt", v: g[0] }, { t: "num", v: arr2(g[1]) }], rotulo: g[0] + " · R$ " + arr2(g[1]).toFixed(2) } : null; } },
+        { id: "skus-baixos", tipo: "so_responder", titulo: "SKUs quase acabando", enunciado: "Sem precisar entregar a tabela limpa, imprima quantos SKUs distintos têm menos de 10 unidades em estoque.", dica: "Quantidade chega como texto, às vezes com espaço; converta para inteiro antes de comparar.",
+          calc: (t) => { const n = conta(t, (r) => r.quantidade < 10); return n ? { esperados: [{ t: "num", v: n }], rotulo: String(n) } : null; } },
+        { id: "silver", tipo: "so_limpar", titulo: "Estoque pronto para o dashboard", enunciado: "Aplique todas as regras e entregue o estoque limpo. Depois clique em Verificar objetivo.", dica: "Depósito em minúsculas, custo numérico, datas em AAAA-MM-DD." } ] }
+  ];
+
+  /* ---------- geração do conjunto sujo ---------- */
+  const TIPO_COL = { id: "texto · sem espaços", nome: "texto · sem espaços nas pontas", cat: "texto · minúsculas", num: "número decimal", int: "inteiro", data: "data AAAA-MM-DD", email: "e-mail · minúsculas" };
+  function sujarCampo(c, v) {
+    switch (c.t) {
+      case "id": return sorteLab(0.15) ? " " + v + " " : v;
+      case "nome": return sorteLab(0.25) ? "  " + v + (sorteLab(0.5) ? " " : "") : v;
+      case "cat": { const s = pegaLab([v, v.toUpperCase(), v[0].toUpperCase() + v.slice(1)]); return sorteLab(0.2) ? " " + s + " " : s; }
+      case "num": { const base = Number(v).toFixed(c.dec == null ? 2 : c.dec); if (c.f === "moeda") return sorteLab(0.35) ? "R$ " + base.replace(".", ",") : base; if (c.f === "virgula") return sorteLab(0.4) ? base.replace(".", ",") : base; return base; }
+      case "int": return sorteLab(0.1) ? " " + v : String(v);
+      case "data": return sorteLab(0.4) ? v.slice(8, 10) + "/" + v.slice(5, 7) + "/" + v.slice(0, 4) : v;
+      case "email": return sorteLab(0.3) ? " " + String(v).toUpperCase() + " " : v;
+      default: return String(v);
     }
-    return out;
   }
-  const tabelaHtml = (rows = linhas, cols = COLS) => '<div class="tabela-rolagem"><table class="tabela lab-grid"><thead><tr>' + cols.map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr></thead><tbody>" +
-    rows.map((l) => "<tr>" + l.map((v) => '<td>' + (v == null ? '<span class="null-cell">NULL</span>' : esc(v)) + "</td>").join("") + "</tr>").join("") + "</tbody></table></div>";
-  function validar(rows) {
-    const vistos = new Set(); let dup = 0, vazios = 0, emails = 0, espacos = 0;
-    for (const r of rows) {
-      const id = String(r[0] ?? "").trim(); if (id) { if (vistos.has(id)) dup++; vistos.add(id); }
-      vazios += r.filter((v) => v == null || !String(v).trim()).length;
-      if (r[2] && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(r[2]).trim())) emails++;
-      if (r.some((v) => typeof v === "string" && v !== v.trim())) espacos++;
+  function quebrar(spec, o) {
+    const l = spec.cols.map((c) => sujarCampo(c, o[c.n])), i = entreLab(0, spec.cols.length - 1), c = spec.cols[i];
+    const ruim = { id: [null, ""], nome: ["   ", null], cat: [null, "  "], num: ["N/D", "abc", null], int: ["N/D", null, ""], data: ["sem data", null], email: ["sem-arroba", null] }[c.t];
+    l[i] = pegaLab(ruim); return l;
+  }
+  function regrasDe(spec) {
+    const por = (t) => spec.cols.filter((c) => c.t === t).map((c) => c.n).join(", ");
+    const r = ["Duplicatas: o mesmo " + spec.cols[0].n + " pode aparecer mais de uma vez; mantenha só uma linha por " + spec.cols[0].n + "."];
+    if (por("id") || por("nome")) r.push("Remova espaços no começo e no fim dos textos (" + [por("id"), por("nome")].filter(Boolean).join(", ") + ").");
+    if (por("cat")) r.push("Categorias em minúsculas e sem espaços sobrando: " + por("cat") + ".");
+    if (por("email")) r.push("E-mail em minúsculas, sem espaços e contendo @.");
+    spec.cols.filter((c) => c.t === "num").forEach((c) => r.push(c.n + " chega como '123.45'" + (c.f === "moeda" ? " ou 'R$ 123,45'" : " ou '123,4'") + ": converta para número com ponto decimal."));
+    if (por("int")) r.push("Converta para inteiro: " + por("int") + ".");
+    if (por("data")) r.push("Datas chegam como AAAA-MM-DD ou DD/MM/AAAA: padronize tudo para AAAA-MM-DD (" + por("data") + "). Cuidado: dayfirst=True do pandas pode trocar dia e mês das datas ISO; converta cada formato separadamente.");
+    r.push("Remova linhas com campo vazio ou inválido (id vazio, texto só com espaços, número como 'N/D', data inválida, e-mail sem @).");
+    return r;
+  }
+  function montarBuiltin(spec) {
+    for (let t = 0; t < 40; t++) {
+      const ctx = spec.ctx(), n = entreLab(14, 18), verdade = [];
+      for (let i = 0; i < n; i++) verdade.push(spec.gerar(i, ctx));
+      const respostas = {}; let valido = true;
+      spec.obj.forEach((ob) => { if (!ob.calc) return; const r = ob.calc(verdade); if (!r) valido = false; else respostas[ob.id] = r; });
+      if (!valido) continue;
+      const linhas = verdade.map((o) => spec.cols.map((c) => sujarCampo(c, o[c.n])));
+      embaralharLab(verdade.slice()).slice(0, entreLab(2, 3)).forEach((o) => linhas.push(spec.cols.map((c) => sujarCampo(c, o[c.n]))));
+      for (let j = 0, k = entreLab(2, 3); j < k; j++) linhas.push(quebrar(spec, spec.gerar(n + j, ctx)));
+      return { cenId: spec.id, spec, tabela: spec.tabela, hist: spec.hist, cols: spec.cols.map((c) => c.n), tipos: spec.cols.map((c) => TIPO_COL[c.t]), chave: spec.cols[0].n, regras: regrasDe(spec), original: embaralharLab(linhas), verdade, respostas };
     }
-    return [["Registros", rows.length], ["IDs duplicados", dup], ["Campos vazios", vazios], ["E-mails inválidos", emails], ["Linhas com espaços extras", espacos]];
+    throw new Error("Não consegui montar um conjunto de dados consistente. Tente novamente.");
   }
-  const SQL_PADRAO = `SELECT * FROM dirty_data ORDER BY id;`;
-  const PY_PADRAO = `import pandas as pd
+  function dsCustom(c) {
+    const ob = c.objetivo, tipo = ob.exige_limpeza === false ? "so_responder" : (c.esperados.length ? "limpar_responder" : "so_limpar");
+    const spec = { id: "custom", nome: c.nome || c.tabela, tabela: c.tabela, obj: [{ id: "custom", tipo, titulo: ob.titulo, enunciado: ob.enunciado, dica: ob.dica || "Releia as regras de limpeza e confira cada coluna." }] };
+    return { cenId: "custom", spec, tabela: c.tabela, hist: c.descricao || "", cols: c.colunas, tipos: null, chave: c.chave, regras: c.regras && c.regras.length ? c.regras : ["Remova duplicatas, padronize textos, números e datas e descarte linhas inválidas."], original: c.linhas, verdade: c.verdade, respostas: { custom: { esperados: c.esperados, rotulo: c.esperados.map((e) => e.v).join(" · "), solucao: c.solucao } } };
+  }
 
-# A tabela original está disponível na variável rows.
-df = pd.DataFrame(rows, columns=["id", "nome", "email", "cidade", "idade", "valor_pedido"])
-
-# MISSÃO: complete a limpeza abaixo.
-# 1) Remova IDs duplicados, mantendo a primeira ocorrência.
-# 2) Remova espaços de nome/cidade e padronize email em minúsculas.
-# 3) Converta idade e valor_pedido para números (use errors="coerce").
-# 4) Remova e-mails inválidos e linhas sem campos obrigatórios.
-
-# Escreva sua solução aqui. O DataFrame final deve continuar se chamando df.
-df`;
-
-  function fecharDb() { try { sqlDb?.close(); } catch (_) {} sqlDb = null; sqlReady = false; }
-  async function obterDb(rows) {
-    if (sqlDb && sqlReady) return sqlDb;
+  /* ---------- estado ---------- */
+  const K_OK = "dbLabConcluidas";
+  let ds = null, objSel = "", linhas = [], customRaw = null, ultimoCen = "pagamentos", sqlDb = null, pythonResultado = null, raiz = null, ctrlIA = null, historicoDuvida = [];
+  const saidas = { sql: "", py: "", erro: "" };
+  const TIPO_ROT = { limpar_responder: "Limpar + responder", so_responder: "Só responder", so_limpar: "Só limpar" };
+  const objAtual = () => ds.spec.obj.find((o) => o.id === objSel) || ds.spec.obj[0];
+  const exigeLimpeza = (o) => o.tipo !== "so_responder";
+  const exigeResposta = (o) => o.tipo !== "so_limpar" && !!(ds.respostas[o.id] && ds.respostas[o.id].esperados.length);
+  const concluidas = () => { const a = armazem.ler(K_OK, []); return Array.isArray(a) ? a : []; };
+  function iniciarDataset(id) {
+    if (id === "custom" && customRaw) ds = dsCustom(customRaw);
+    else { id = id === "custom" ? "pagamentos" : id; ds = montarBuiltin(CENARIOS.find((c) => c.id === id) || CENARIOS[0]); }
+    ultimoCen = ds.cenId; objSel = ds.spec.obj[0].id; linhas = clone(ds.original);
+    fecharDb(); pythonResultado = null; saidas.sql = saidas.py = saidas.erro = "";
+  }
+  function fecharDb() { try { sqlDb && sqlDb.close(); } catch (_) {} sqlDb = null; }
+  async function obterDb() {
+    if (sqlDb) return sqlDb;
     await carregarScript("https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js", "sqljs");
     const SQL = await window.initSqlJs({ locateFile: (f) => "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/" + f });
     sqlDb = new SQL.Database();
-    sqlDb.run("CREATE TABLE dirty_data (id TEXT, nome TEXT, email TEXT, cidade TEXT, idade TEXT, valor_pedido TEXT)");
-    const st = sqlDb.prepare("INSERT INTO dirty_data VALUES (?,?,?,?,?,?)");
-    rows.forEach((r) => st.run(COLS.map((_, i) => r[i] == null ? null : String(r[i])))); st.free(); sqlReady = true;
+    sqlDb.run("CREATE TABLE " + ds.tabela + " (" + ds.cols.map((c) => c + " TEXT").join(", ") + ")");
+    const st = sqlDb.prepare("INSERT INTO " + ds.tabela + " VALUES (" + ds.cols.map(() => "?").join(",") + ")");
+    linhas.forEach((r) => st.run(ds.cols.map((_, i) => r[i] == null ? null : String(r[i])))); st.free();
     return sqlDb;
   }
-  function consultaTabela(db, sql = "SELECT * FROM dirty_data") {
-    const r = db.exec(sql); if (!r.length) return { columns: COLS, values: [], changes: db.getRowsModified() };
-    return { columns: r[0].columns, values: r[0].values, changes: db.getRowsModified() };
+  const tabelaHtml = (rows, cols) => '<div class="tabela-rolagem"><table class="tabela lab-grid"><thead><tr>' + cols.map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr></thead><tbody>" +
+    rows.map((l) => "<tr>" + l.map((v) => "<td>" + (v == null ? '<span class="null-cell">NULL</span>' : esc(v)) + "</td>").join("") + "</tr>").join("") + "</tbody></table></div>";
+
+  /* ---------- verificação ---------- */
+  function igual(v, t) {
+    if (t == null) return v == null || String(v).trim() === "";
+    const s = v == null ? "" : String(v);
+    if (typeof t === "number") return /^-?\d+(\.\d+)?$/.test(s.trim()) && Math.abs(Number(s) - t) < 0.011;
+    if (typeof t === "string" && /^\d{4}-\d{2}-\d{2}$/.test(t)) return s.slice(0, 10) === t;
+    return s === String(t);
   }
-  function mostrarTabela(slot, tabela) {
-    if (!tabela || !tabela.columns) { slot.innerHTML = ""; return; }
-    slot.innerHTML = '<div class="ide-result-head"><strong>Resultado executado</strong><span>' + tabela.values.length + ' linha(s) · ' + tabela.columns.length + ' coluna(s)</span></div>' + tabelaHtml(tabela.values, tabela.columns);
+  function avaliarQualidade() {
+    const norm = (x) => String(x == null ? "" : x).trim().replace(/\.0+$/, "");
+    const ki = ds.cols.indexOf(ds.chave), mapa = new Map(ds.verdade.map((r) => [norm(r[ds.chave]), r]));
+    const vistos = new Set(), certos = new Set(), difs = {}; let dup = 0, extra = 0, celulas = 0;
+    linhas.forEach((l) => {
+      const k = norm(l[ki]);
+      if (k && vistos.has(k)) { dup++; return; } vistos.add(k);
+      const t = mapa.get(k); if (!t) { extra++; return; }
+      certos.add(k);
+      ds.cols.forEach((c, i) => { if (!igual(l[i], t[c])) { difs[c] = (difs[c] || 0) + 1; celulas++; } });
+    });
+    const falt = ds.verdade.length - certos.size, ok = !dup && !extra && !falt && !celulas;
+    const dicas = [];
+    if (dup) dicas.push("ainda há ids repetidos");
+    if (extra) dicas.push("sobraram linhas inválidas ou fora do padrão de id");
+    if (falt) dicas.push("faltam registros válidos (limpou demais?)");
+    if (celulas) dicas.push("valores fora do padrão em: " + Object.entries(difs).map(([c, n]) => c + " (" + n + ")").join(", "));
+    return { ok, metricas: [["Linhas na tabela", linhas.length + " (esperado " + ds.verdade.length + ")"], ["IDs duplicados", dup], ["Linhas inválidas", extra], ["Registros faltando", falt], ["Células fora do padrão", celulas]], dicas };
   }
-  function mostrarDiagnostico(root, rows) {
-    const v = validar(rows), ok = v[1][1] === 0 && v[2][1] === 0 && v[3][1] === 0 && v[4][1] === 0;
-    $("#labDiag", root).innerHTML = '<div class="lab-diagnostico"><div class="contadores">' + v.map(([k, n]) => '<div><b>' + n + '</b>' + k + '</div>').join("") + '</div><p class="' + (ok ? 'lab-ok' : 'lab-pendente') + '">' + (ok ? 'Objetivo atingido: não foram encontrados duplicados, campos vazios, e-mails inválidos ou espaços extras.' : 'Ainda existem problemas. Continue ajustando a consulta ou o código e valide novamente.') + '</p></div>';
+  function avaliarResposta(o) {
+    const r = ds.respostas[o.id], texto = (saidas.py || "") + "\n" + (saidas.sql || "");
+    const itens = r.esperados.map((e, i) => ({ i, ok: achouEsperado(texto, e), t: e.t }));
+    return { ok: itens.every((x) => x.ok), itens };
+  }
+  function verificar() {
+    const o = objAtual(), partes = []; let tudo = true;
+    if (exigeLimpeza(o)) {
+      const q = avaliarQualidade(); tudo = tudo && q.ok;
+      partes.push('<div class="lab-passo ' + (q.ok ? "ok" : "pend") + '"><strong>' + (q.ok ? "✓ Tabela limpa" : "✗ Tabela ainda não está limpa") + "</strong>" +
+        '<div class="contadores">' + q.metricas.map(([k, v]) => "<div><b>" + esc(v) + "</b>" + esc(k) + "</div>").join("") + "</div>" +
+        (q.ok ? "" : "<p>Ajuste: " + esc(q.dicas.join("; ")) + ".</p>" + (pythonResultado ? '<p class="mini">Você tem um resultado Python ainda não aplicado: clique em “Aplicar resultado Python ao conjunto de dados”.</p>' : "")) + "</div>");
+    }
+    if (exigeResposta(o)) {
+      const a = avaliarResposta(o); tudo = tudo && a.ok;
+      partes.push('<div class="lab-passo ' + (a.ok ? "ok" : "pend") + '"><strong>' + (a.ok ? "✓ Resposta encontrada na saída" : "✗ A resposta ainda não apareceu na saída") + "</strong>" +
+        (a.ok ? "" : "<p>Falta aparecer " + a.itens.filter((x) => !x.ok).length + " de " + a.itens.length + " valor(es) esperado(s). Use <code>print(...)</code> no Python ou deixe o resultado final numa consulta SQL, depois verifique de novo. Dica: o último código executado é o que conta.</p>") + "</div>");
+    }
+    if (tudo) {
+      const chave = ds.cenId + ":" + o.id;
+      if (ds.cenId !== "custom" && !concluidas().includes(chave)) { armazem.gravar(K_OK, concluidas().concat(chave)); redesenharMissao(); }
+      partes.push('<div class="lab-passo ok final"><strong>🎯 Missão cumprida!</strong><p>Todos os critérios deste objetivo foram atendidos. Escolha outro objetivo ou gere um novo conjunto de dados.</p></div>');
+    }
+    $("#labDiag", raiz).innerHTML = '<div class="lab-diagnostico">' + partes.join("") + "</div>";
+  }
+
+  /* ---------- HTML ---------- */
+  const botoesCen = () => CENARIOS.map((c) => '<button type="button" class="lab-cen" data-cen="' + c.id + '" aria-pressed="' + (ds.cenId === c.id) + '"><span class="lab-cen-ico" aria-hidden="true">' + c.icone + "</span><b>" + esc(c.nome) + "</b><code>" + c.tabela + "</code></button>").join("") +
+    (customRaw ? '<button type="button" class="lab-cen" data-cen="custom" aria-pressed="' + (ds.cenId === "custom") + '"><span class="lab-cen-ico" aria-hidden="true">✨</span><b>' + esc(customRaw.nome || "Criado pela IA") + "</b><code>" + esc(customRaw.tabela) + "</code></button>" : "");
+  function htmlMissao() {
+    const o = objAtual(), feitas = concluidas();
+    return '<section class="lab-escolha"><p class="olho">1 · Escolha o banco de dados</p><div class="lab-cenarios">' + botoesCen() + '</div><p class="olho">2 · Escolha o objetivo</p><div class="lab-objs">' +
+      ds.spec.obj.map((x) => '<button type="button" class="lab-obj" data-obj="' + x.id + '" aria-pressed="' + (x.id === o.id) + '"><span class="pilula">' + TIPO_ROT[x.tipo] + "</span> " + esc(x.titulo) + (feitas.includes(ds.cenId + ":" + x.id) ? ' <span class="pilula ok">✓ feita</span>' : "") + "</button>").join("") + "</div></section>" +
+      '<section class="lab-missao"><div><span class="ticket-kicker">MISSÃO · ' + TIPO_ROT[o.tipo].toUpperCase() + "</span><h2>" + esc(o.titulo) + "</h2><p>" + esc(o.enunciado) + "</p>" +
+      '<details class="lab-regras"><summary>Regras de limpeza deste banco</summary><ul>' + ds.regras.map((r) => "<li>" + esc(r) + "</li>").join("") + "</ul>" + (o.tipo === "so_responder" ? "<p class=\"mini\">Nesta missão a tabela limpa não é cobrada, mas você precisa limpar o suficiente para acertar a resposta.</p>" : "") + "</details></div>" +
+      '<div class="lab-meta"><span><b>' + ds.original.length + "</b> linhas brutas</span><span><b>" + ds.cols.length + "</b> colunas</span><span><b>1</b> objetivo verificável</span></div></section>";
+  }
+  function htmlDados() {
+    const sqlPadrao = "-- TABELA: " + ds.tabela + "\nSELECT * FROM " + ds.tabela + ";";
+    const pyPadrao = "import pandas as pd\n\n# TABELA: " + ds.tabela + "\n# Os dados chegam em rows (lista de listas); COLUNAS traz os nomes das colunas.\ndf = pd.DataFrame(rows, columns=COLUNAS)\n\n# Escreva a limpeza aqui. O DataFrame final deve continuar se chamando df.\n# Para a resposta da missão, use print(...).\n\ndf";
+    return '<section class="lab-dataset"><div class="lab-tabela-id"><span class="lab-tabela-rot">TABELA</span><code id="labNomeTabela">' + esc(ds.tabela) + '</code><button type="button" class="btn btn-mini" data-lab="copiar">Copiar nome</button></div>' +
+      (ds.hist ? '<p class="lab-hist">' + esc(ds.hist) + "</p>" : "") +
+      '<div class="lab-esquema" aria-label="Colunas da tabela">' + ds.cols.map((c, i) => "<span><b>" + esc(c) + "</b>" + (ds.tipos ? "<i>" + esc(ds.tipos[i]) + "</i>" : "") + "</span>").join("") + "</div>" +
+      '<p class="mini discreto">Como acessar: no SQL use <code>FROM ' + esc(ds.tabela) + "</code>; no Python use as variáveis <code>rows</code>, <code>COLUNAS</code> e <code>TABELA</code>.</p>" +
+      '<div class="linha-btns lab-toolbar"><button type="button" class="btn" data-lab="novo">↻ Novo conjunto de dados</button><button type="button" class="btn btn-texto" data-lab="reset">Restaurar tabela original</button></div>' +
+      '<p class="lab-legenda"><code>' + esc(ds.tabela) + '</code> · <span id="labTotal">' + linhas.length + "</span> linhas</p><div id=\"labTabelaCaixa\">" + tabelaHtml(linhas, ds.cols) + "</div></section>" +
+      '<section class="lab-ide-wrap"><div class="lab-section-head"><div><p class="olho">Ambiente de desenvolvimento</p><h2>SQL & Python IDE</h2></div><span class="pill">Execução local isolada</span></div>' +
+      '<div class="lab"><article class="lab-editor"><div class="ide-barra"><span>▣ SQL · SQLite</span><span class="mini">Tabela: ' + esc(ds.tabela) + '</span></div><textarea id="labSql" spellcheck="false">' + esc(sqlPadrao) + '</textarea><div class="ide-actions"><button type="button" class="btn btn-tinta" data-lab="sql">▶ Executar SQL</button><span class="mini discreto">UPDATE/DELETE alteram a própria tabela · Ctrl+Enter</span></div></article>' +
+      '<article class="lab-editor"><div class="ide-barra"><span>▣ Python · pandas</span><span class="mini">Tabela: ' + esc(ds.tabela) + '</span></div><textarea id="labPy" spellcheck="false">' + esc(pyPadrao) + '</textarea><div class="ide-actions"><button type="button" class="btn btn-tinta" data-lab="py">▶ Executar Python</button><span class="mini discreto">pandas disponível · sem rede · Ctrl+Enter</span></div></article></div>' +
+      '<section class="lab-result"><div class="lab-section-head"><div><p class="olho">Console e visualização</p><h3>Resultado da execução</h3></div><span class="mini discreto" id="labRunState">Aguardando execução</span></div><div id="labResultado" class="lab-result-body"><div class="ide-empty">Execute uma consulta SQL ou um script Python para ver aqui o console e a tabela.</div></div><div class="linha-btns" id="labAplicarWrap" hidden><button type="button" class="btn" data-lab="aplicar">Aplicar resultado Python ao conjunto de dados</button></div></section>' +
+      '<section class="lab-verifica"><div class="lab-section-head"><div><p class="olho">Conferência</p><h3>Verificar o objetivo</h3></div></div><div class="linha-btns"><button type="button" class="btn btn-tinta" data-lab="verificar">✓ Verificar objetivo</button><button type="button" class="btn" data-lab="dica">💡 Dica</button><button type="button" class="btn btn-texto" data-lab="resposta">Ver resposta de referência</button></div><div id="labDiag" aria-live="polite"></div></section></section>';
+  }
+  const EXEMPLOS = ["Banco de pagamentos; limpar e mostrar o valor mais pago do ano", "Banco de consultas médicas, descobrir qual especialidade tem mais faltas", "Banco de entregas de uma transportadora, achar o motorista mais pontual", "Banco de reservas de hotel, total faturado por tipo de quarto"];
+  function htmlAssistente() {
+    return '<section class="lab-ia" id="labIA"><div class="lab-section-head"><div><p class="olho">Assistente do laboratório</p><h2>Peça um banco de dados ou tire dúvidas</h2></div><span class="pill">Escopo restrito</span></div>' +
+      '<p class="mini discreto">Este assistente só cria bancos de dados sujos com um objetivo para este laboratório e responde dúvidas sobre eles (a tabela, a missão, SQL, pandas e limpeza de dados). Qualquer outro pedido é recusado. Se você não pedir um objetivo, ele cria um.</p>' +
+      '<div class="lab-ia-grid"><form class="lab-ia-card" id="labGerarForm"><label class="campo"><span>Que banco de dados você quer, e qual o objetivo?</span><textarea id="labPedido" maxlength="500" rows="4" placeholder="Ex.: banco de pagamentos; objetivo: limpar a tabela e imprimir o valor mais pago do ano"></textarea></label>' +
+      '<div class="lab-exemplos">' + EXEMPLOS.map((x) => '<button type="button" class="btn btn-mini btn-texto" data-ex="' + esc(x) + '">' + esc(x.split(";")[0].split(",")[0]) + "</button>").join("") + '</div>' +
+      '<div class="linha-btns"><button type="submit" class="btn btn-tinta" id="labGerarBtn">✨ Gerar banco + objetivo</button><button type="button" class="btn btn-perigo btn-mini" data-lab="ia-parar" hidden>Parar</button></div><p class="status" id="labGerarStatus" role="status"></p></form>' +
+      '<div class="lab-ia-card"><div class="lab-duvida-log" id="labDuvidaLog" role="log" aria-live="polite"><p class="mini discreto">Pergunte sobre a tabela atual, a missão, SQL, pandas ou limpeza. Ele explica e dá pistas, mas não entrega a resposta final.</p></div>' +
+      '<form id="labDuvidaForm"><textarea id="labDuvida" maxlength="600" rows="3" placeholder="Ex.: como converto \'R$ 12,50\' em número no pandas?"></textarea><div class="linha-btns"><button type="submit" class="btn">Perguntar</button></div><p class="status" id="labDuvidaStatus" role="status"></p></form></div></div></section>';
+  }
+
+  /* ---------- tela e interação ---------- */
+  function contextoParaIA() {
+    const o = objAtual();
+    return "Tabela: " + ds.tabela + "\nColunas: " + ds.cols.join(", ") + "\nMissão (" + TIPO_ROT[o.tipo] + "): " + o.titulo + " — " + o.enunciado + "\nRegras de limpeza: " + ds.regras.join(" | ") +
+      "\nAmostra da tabela bruta (primeiras 8 linhas): " + JSON.stringify(ds.original.slice(0, 8)) + "\nLinhas atuais na tabela: " + linhas.length + (saidas.erro ? "\nÚltimo erro do aluno: " + saidas.erro.slice(0, 500) : "");
+  }
+  const valorEditor = (id) => { const el = $(id, raiz); return el._cm ? el._cm.getValue() : el.value; };
+  function montarEditores() {
+    const s = $("#labSql", raiz), p = $("#labPy", raiz);
+    if (s) criarEditorIDE(s, "text/x-sql", { height: 300 });
+    if (p) criarEditorIDE(p, "python", { height: 360 });
+  }
+  function redesenhar() { $("#labMissaoBox", raiz).innerHTML = htmlMissao(); $("#labDadosBox", raiz).innerHTML = htmlDados(); montarEditores(); }
+  function redesenharMissao() { const b = $("#labMissaoBox", raiz); if (b) b.innerHTML = htmlMissao(); }
+  function atualizarTabela() { $("#labTabelaCaixa", raiz).innerHTML = tabelaHtml(linhas, ds.cols); $("#labTotal", raiz).textContent = linhas.length; }
+  function mostrarResultado(consoleTxt, ok, tabela) {
+    const alvo = $("#labResultado", raiz);
+    alvo.innerHTML = (consoleTxt ? '<div class="ide-console ' + (ok ? "ok" : "erro") + '">' + esc(consoleTxt) + "</div>" : "") +
+      (tabela && tabela.columns ? '<div class="ide-result-head"><strong>Tabela do resultado</strong><span>' + tabela.values.length + " linha(s) · " + tabela.columns.length + " coluna(s)</span></div>" + tabelaHtml(tabela.values, tabela.columns) : "");
+  }
+  async function rodarSQL(setState) {
+    const sql = valorEditor("#labSql"); if (!sql.trim()) throw new Error("Escreva uma consulta SQL.");
+    const db = await obterDb(), res = db.exec(sql), alt = db.getRowsModified(), ultima = res.length ? res[res.length - 1] : null;
+    const tudo = db.exec("SELECT * FROM " + ds.tabela + " ORDER BY rowid"), comp = tudo.length ? { columns: tudo[0].columns, values: tudo[0].values } : { columns: ds.cols, values: [] };
+    mostrarResultado("", true, ultima ? { columns: ultima.columns, values: ultima.values } : comp);
+    linhas = comp.values.map((r) => r.map((x) => x == null ? null : String(x))); atualizarTabela();
+    saidas.sql = ultima ? ultima.values.map((r) => r.join(" ")).join("\n") : ""; saidas.erro = ""; pythonResultado = null; $("#labAplicarWrap", raiz).hidden = true;
+    setState(ultima ? "Consulta concluída · " + ultima.values.length + " linha(s)" : alt + " linha(s) alterada(s) · tabela sincronizada");
+  }
+  async function rodarPython(setState) {
+    const code = valorEditor("#labPy");
+    mostrarResultado("Preparando ambiente Python…", true);
+    const r = await python.executar(code, { linhas, vars: { COLUNAS: ds.cols, TABELA: ds.tabela }, pandas: true, limite: 12000, tempo: 20000, aoEstado: setState });
+    const texto = r.saida === "(sem saída)" ? "" : r.saida;
+    if (!r.ok) { saidas.py = ""; saidas.erro = r.saida; mostrarResultado(r.saida, false); setState("Python encontrou um erro", true); return; }
+    saidas.py = texto; saidas.erro = ""; pythonResultado = r.tabela;
+    const tab = r.tabela && r.tabela.columns ? { columns: r.tabela.columns, values: r.tabela.data } : null;
+    mostrarResultado(texto || "Execução concluída (nenhum print neste script).", true, tab);
+    $("#labAplicarWrap", raiz).hidden = !tab;
+    setState(tab ? "Python executado · DataFrame df detectado" : "Python executado · nenhum DataFrame chamado df");
+  }
+  function aplicarPython() {
+    if (!pythonResultado) throw new Error("Execute um script que produza um DataFrame chamado df antes de aplicar.");
+    const cols = pythonResultado.columns || [], vals = pythonResultado.data || [];
+    if (!cols.length) throw new Error("O DataFrame não possui colunas.");
+    linhas = vals.map((r) => ds.cols.map((c) => { const i = cols.indexOf(c); return i < 0 || r[i] == null ? null : String(r[i]); }));
+    fecharDb(); atualizarTabela(); pythonResultado = null; $("#labAplicarWrap", raiz).hidden = true;
+    return linhas.length;
+  }
+  async function gerarComIA() {
+    const st = $("#labGerarStatus", raiz), btn = $("#labGerarBtn", raiz), parar = $('[data-lab="ia-parar"]', raiz);
+    const marcar = (t, cls) => { st.textContent = t; st.className = "status" + (cls ? " " + cls : ""); };
+    if (!App.ia || !App.ia.gerarCenarioLab) return marcar("A camada de IA não está disponível.", "err");
+    ctrlIA = new AbortController(); btn.disabled = true; parar.hidden = false;
+    try {
+      const c = await App.ia.gerarCenarioLab({ pedido: $("#labPedido", raiz).value, sinal: ctrlIA.signal, aoStatus: (t) => marcar(t) });
+      customRaw = c; iniciarDataset("custom"); redesenhar();
+      marcar("Banco criado: " + c.tabela + ". A missão apareceu acima — role a página para cima.", "ok");
+      $("#labMissaoBox", raiz).scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (err) { marcar(err.name === "AbortError" || err.aborto ? "Geração interrompida." : err.foraEscopo ? err.message : "Não foi possível gerar: " + err.message, err.name === "AbortError" || err.aborto ? "" : "err"); }
+    finally { ctrlIA = null; btn.disabled = false; parar.hidden = true; }
+  }
+  async function perguntarIA() {
+    const campo = $("#labDuvida", raiz), st = $("#labDuvidaStatus", raiz), log = $("#labDuvidaLog", raiz), pergunta = campo.value.trim(); if (!pergunta) return;
+    if (!App.ia || !App.ia.duvidaLab) { st.textContent = "A camada de IA não está disponível."; st.className = "status err"; return; }
+    if (log.querySelector(".discreto") && !log.querySelector(".lab-msg")) log.innerHTML = "";
+    log.insertAdjacentHTML("beforeend", '<div class="lab-msg eu">' + esc(pergunta) + "</div>"); campo.value = ""; st.textContent = "Pensando…"; st.className = "status";
+    try {
+      const resp = await App.ia.duvidaLab({ pergunta, contexto: contextoParaIA(), historico: historicoDuvida });
+      historicoDuvida.push({ role: "user", content: pergunta }, { role: "assistant", content: resp }); historicoDuvida = historicoDuvida.slice(-8);
+      log.insertAdjacentHTML("beforeend", '<div class="lab-msg ia">' + md(resp) + "</div>"); st.textContent = "";
+    } catch (err) {
+      log.insertAdjacentHTML("beforeend", '<div class="lab-msg ia ' + (err.foraEscopo ? "recusa" : "falha") + '">' + esc(err.foraEscopo ? err.message : "Não consegui responder: " + err.message) + "</div>"); st.textContent = "";
+    }
+    log.scrollTop = log.scrollHeight;
   }
   return {
+    CENARIOS, montarBuiltin, numerosDoTexto, achouEsperado,
     async executarQuestaoSQL(sql) {
       await carregarScript("https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js", "sqljs");
       const SQL = await window.initSqlJs({ locateFile: (f) => "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/" + f });
       const db = new SQL.Database();
       try {
         db.run("CREATE TABLE dirty_data (id TEXT, nome TEXT, email TEXT, cidade TEXT, idade TEXT, valor_pedido TEXT)");
-        const sample = [["1"," Ana Silva ","ANA@EXEMPLO.COM"," sao paulo ","30","R$ 10,50"],["1","Ana duplicada","ana2@exemplo.com","Rio","31","20"],["2","Bia Costa","email-invalido","Recife","vinte","5"],["3","Caio Lima","caio@exemplo.com","Curitiba","28","99.90"]];
+        const sample = [["1", " Ana Silva ", "ANA@EXEMPLO.COM", " sao paulo ", "30", "R$ 10,50"], ["1", "Ana duplicada", "ana2@exemplo.com", "Rio", "31", "20"], ["2", "Bia Costa", "email-invalido", "Recife", "vinte", "5"], ["3", "Caio Lima", "caio@exemplo.com", "Curitiba", "28", "99.90"]];
         const st = db.prepare("INSERT INTO dirty_data VALUES (?,?,?,?,?,?)"); sample.forEach((r) => st.run(r)); st.free();
         const res = db.exec(String(sql || ""));
         if (res.length) return { columns: res[0].columns, values: res[0].values };
@@ -2882,65 +3233,48 @@ df`;
       } finally { db.close(); }
     },
     renderResultadoQuestao(tabela) { return tabelaHtml(tabela.values || [], tabela.columns || []); },
+    focarAssistente() { const s = $("#labIA"); if (!s) return; s.scrollIntoView({ behavior: "smooth", block: "start" }); setTimeout(() => $("#labDuvida")?.focus(), 300); },
     tela() {
-      linhas = gerar(); originalLinhas = clone(linhas); fecharDb(); pythonResultado = null; editores = {};
-      return '<div class="coluna-larga lab-page" data-lab-page><p class="olho">Laboratório prático · SQL + Python</p><h1>Limpeza de dados</h1><p class="lead">Você recebeu uma tabela operacional com dados sujos. Sua missão é corrigir os registros de verdade, executar consultas e conferir o resultado em uma grade — não apenas imprimir comandos.</p>' +
-        '<section class="lab-missao"><div><span class="ticket-kicker">MISSÃO</span><h2>Prepare a tabela para a camada Silver</h2><p>Remova IDs duplicados, normalize nome, e-mail e cidade, converta idade e valor do pedido para números e elimine registros sem ID, nome, cidade, idade, valor ou com e-mail inválido.</p></div><div class="lab-meta"><span><b id="labTotal">' + linhas.length + '</b> linhas de origem</span><span><b>2</b> linguagens</span><span><b>1</b> objetivo verificável</span></div></section>' +
-        '<div class="linha-btns lab-toolbar"><button type="button" class="btn" data-lab="novo">↻ Novo conjunto de dados</button><button type="button" class="btn btn-tinta" data-lab="validar">✓ Verificar qualidade</button><button type="button" class="btn btn-texto" data-lab="reset">Restaurar banco original</button></div>' +
-        '<section class="lab-dataset"><div class="lab-section-head"><div><p class="olho">Fonte de dados</p><h3>dirty_data</h3></div><span class="mini discreto">Amostra real do banco em memória</span></div><div id="labTabelaCaixa">' + tabelaHtml() + '</div><div id="labDiag" aria-live="polite"></div></section>' +
-        '<section class="lab-ide-wrap"><div class="lab-section-head"><div><p class="olho">Ambiente de desenvolvimento</p><h2>SQL & Python IDE</h2></div><span class="pill">Execução local isolada</span></div>' +
-        '<div class="lab"><article class="lab-editor"><div class="ide-barra"><span>▣ SQL · SQLite</span><span class="mini">Banco persistente nesta sessão</span></div><textarea id="labSql" spellcheck="false">' + esc(SQL_PADRAO) + '</textarea><div class="ide-actions"><button type="button" class="btn btn-tinta" data-lab="sql">▶ Executar SQL</button><span class="mini discreto">SELECT, UPDATE, DELETE, INSERT, CREATE</span></div></article>' +
-        '<article class="lab-editor"><div class="ide-barra"><span>▣ Python · pandas</span><span class="mini">Pyodide em Web Worker</span></div><textarea id="labPy" spellcheck="false">' + esc(PY_PADRAO) + '</textarea><div class="ide-actions"><button type="button" class="btn btn-tinta" data-lab="py">▶ Executar Python</button><span class="mini discreto">pandas disponível · sem acesso à rede</span></div></article></div>' +
-        '<section class="lab-result"><div class="lab-section-head"><div><p class="olho">Console e visualização</p><h3>Resultado da execução</h3></div><span class="mini discreto" id="labRunState">Aguardando execução</span></div><div id="labResultado" class="lab-result-body"><div class="ide-empty">Execute uma consulta SQL ou um script Python para ver aqui os resultados em tabela.</div></div><div class="linha-btns" id="labAplicarWrap" hidden><button type="button" class="btn" data-lab="aplicar">Aplicar resultado Python ao conjunto de dados</button></div></section></section>' +
+      iniciarDataset(ultimoCen);
+      return '<div class="coluna-larga lab-page" data-lab-page><p class="olho">Laboratório prático · SQL + Python</p><h1>Missões com dados sujos</h1><p class="lead">Escolha um banco de dados sujo e um objetivo — limpar, responder uma pergunta de negócio ou os dois. A tabela de trabalho aparece sempre em destaque, e a conferência diz exatamente o que falta. Você também pode pedir à IA um banco novo com objetivo próprio.</p>' +
+        '<div id="labMissaoBox">' + htmlMissao() + '</div><div id="labDadosBox">' + htmlDados() + "</div>" + htmlAssistente() +
         '<p class="mini discreto lab-aviso">Este laboratório executa SQLite e Python/pandas no seu navegador. Ele não se conecta a um workspace Databricks nem executa Spark distribuído; PySpark real exige um cluster ou SQL Warehouse conectado.</p></div>';
     },
-    ligar(root) {
-      const sqlEl = $("#labSql", root), pyEl = $("#labPy", root), result = $("#labResultado", root), state = $("#labRunState", root);
-      const sqlCM = criarEditorIDE(sqlEl, "text/x-sql", { height: 300 });
-      const pyCM = criarEditorIDE(pyEl, "python", { height: 360 });
-      editores = { sqlCM, pyCM };
-      const get = (cm, el) => cm ? cm.getValue() : el.value;
-      const setState = (t, erro = false) => { state.textContent = t; state.classList.toggle("erro", erro); };
-      const runSQL = async () => {
-        const db = await obterDb(linhas), sql = get(sqlCM, sqlEl);
-        const res = consultaTabela(db, sql);
-        const ehConsulta = /^\s*(select|with|pragma|explain)\b/i.test(sql);
-        const vis = ehConsulta ? res : consultaTabela(db, "SELECT * FROM dirty_data ORDER BY id");
-        mostrarTabela(result, vis);
-        linhas = consultaTabela(db, "SELECT * FROM dirty_data ORDER BY id").values.map((r) => r.map((x) => x == null ? null : String(x)));
-        $("#labTabelaCaixa", root).innerHTML = tabelaHtml(); $("#labTotal", root).textContent = linhas.length;
-        $("#labAplicarWrap", root).hidden = true;
-        setState(ehConsulta ? 'Consulta concluída' : (res.changes + ' linha(s) alterada(s) · tabela sincronizada'));
-      };
+    ligar(principal) {
+      /* Os ouvintes ficam na própria página do laboratório (e não no <main>, que persiste entre rotas). */
+      const root = $("[data-lab-page]", principal) || principal;
+      raiz = root; historicoDuvida = []; montarEditores();
       root.addEventListener("click", async (e) => {
-        const b = e.target.closest("[data-lab]"); if (!b) return;
-        const acao = b.dataset.lab;
-        if (acao === "novo" || acao === "reset") { linhas = acao === "novo" ? gerar() : clone(originalLinhas); if (acao === "novo") originalLinhas = clone(linhas); fecharDb(); pythonResultado = null; $("#labTabelaCaixa", root).innerHTML = tabelaHtml(); $("#labTotal", root).textContent = linhas.length; $("#labDiag", root).innerHTML = ""; result.innerHTML = '<div class="ide-empty">Novo conjunto de dados carregado. Execute uma consulta para começar.</div>'; $("#labAplicarWrap", root).hidden = true; setState("Banco original restaurado"); return; }
-        if (acao === "validar") { mostrarDiagnostico(root, linhas); return; }
+        const cen = e.target.closest("[data-cen]"), obj = e.target.closest("[data-obj]"), ex = e.target.closest("[data-ex]"), b = e.target.closest("[data-lab]");
+        if (cen) { iniciarDataset(cen.dataset.cen); redesenhar(); return; }
+        if (obj) { objSel = obj.dataset.obj; redesenharMissao(); $("#labDiag", raiz) && ($("#labDiag", raiz).innerHTML = ""); return; }
+        if (ex) { $("#labPedido", root).value = ex.dataset.ex; $("#labPedido", root).focus(); return; }
+        if (!b) return;
+        const acao = b.dataset.lab, setState = (t, erro) => { const s = $("#labRunState", root); if (s) { s.textContent = t; s.classList.toggle("erro", !!erro); } };
+        if (acao === "ia-parar") { ctrlIA && ctrlIA.abort(); return; }
+        if (acao === "novo") { iniciarDataset(ds.cenId); redesenhar(); return; }
+        if (acao === "reset") { linhas = clone(ds.original); fecharDb(); pythonResultado = null; saidas.sql = saidas.py = saidas.erro = ""; atualizarTabela(); $("#labDiag", root).innerHTML = ""; $("#labAplicarWrap", root).hidden = true; $("#labResultado", root).innerHTML = '<div class="ide-empty">Tabela original restaurada.</div>'; setState("Tabela original restaurada"); return; }
+        if (acao === "copiar") { try { await navigator.clipboard.writeText(ds.tabela); aviso("Nome da tabela copiado: " + ds.tabela); } catch (_) { aviso("Nome da tabela: " + ds.tabela); } return; }
+        if (acao === "verificar") { verificar(); return; }
+        if (acao === "dica") { $("#labDiag", root).innerHTML = '<div class="lab-diagnostico"><div class="lab-passo dica"><strong>💡 Dica</strong><p>' + esc(objAtual().dica || "Releia as regras de limpeza e confira cada coluna.") + "</p></div></div>"; return; }
+        if (acao === "resposta") {
+          if (!confirm("Ver a resposta de referência? Tente verificar sua solução antes — assim você aprende mais.")) return;
+          const o = objAtual(), r = ds.respostas[o.id]; let html;
+          if (r) html = "<p>Resposta esperada: <strong>" + esc(r.rotulo) + "</strong></p>" + (r.solucao ? "<p class=\"mini\">Solução de referência em Python:</p><pre><code>" + esc(r.solucao) + "</code></pre>" : "");
+          else html = "<p>Esta missão não tem uma pergunta final: o objetivo é deixar a tabela igual à versão limpa. Use as regras de limpeza e a conferência para chegar lá.</p>";
+          $("#labDiag", root).innerHTML = '<div class="lab-diagnostico"><div class="lab-passo dica"><strong>Resposta de referência</strong>' + html + "</div></div>"; return;
+        }
         b.disabled = true; b.setAttribute("aria-busy", "true");
         try {
-          if (acao === "sql") { setState("Executando SQL…"); await runSQL(); }
-          if (acao === "py") {
-            setState("Carregando Python/pandas e executando…"); result.innerHTML = '<div class="ide-console">Preparando ambiente Python…</div>';
-            const code = get(pyCM, pyEl);
-            const r = await python.executar(code, { linhas, pandas: true, limite: 12000, tempo: 15000, aoEstado: setState });
-            if (!r.ok) { result.innerHTML = '<div class="ide-console erro">' + esc(r.saida) + '</div>'; setState("Python encontrou um erro", true); }
-            else {
-              pythonResultado = r.tabela;
-              result.innerHTML = '<div class="ide-console ok">' + esc(r.saida || "Execução concluída sem mensagens no console.") + '</div>';
-              if (r.tabela) { mostrarTabela(result, r.tabela); $("#labAplicarWrap", root).hidden = false; setState("Python executado · DataFrame detectado"); }
-              else setState("Python executado · nenhum DataFrame chamado df foi encontrado");
-            }
-          }
-          if (acao === "aplicar") {
-            if (!pythonResultado) throw new Error("Execute um script que produza um DataFrame chamado df antes de aplicar.");
-            const cols = pythonResultado.columns || [], values = pythonResultado.data || [];
-            if (!cols.length) throw new Error("O DataFrame não possui colunas.");
-            const normalized = values.map((r) => COLS.map((c) => { const i = cols.indexOf(c); return i < 0 ? null : r[i] == null ? null : String(r[i]); }));
-            linhas = normalized; fecharDb(); $("#labTabelaCaixa", root).innerHTML = tabelaHtml(); $("#labTotal", root).textContent = linhas.length; mostrarDiagnostico(root, linhas); $("#labAplicarWrap", root).hidden = true; setState("Resultado Python aplicado ao conjunto de dados");
-          }
-        } catch (err) { result.innerHTML = '<div class="ide-console erro">' + esc(err.message) + '</div>'; setState("Falha na execução", true); }
+          if (acao === "sql") { setState("Executando SQL…"); await rodarSQL(setState); }
+          if (acao === "py") { setState("Carregando Python/pandas e executando…"); await rodarPython(setState); }
+          if (acao === "aplicar") { const n = aplicarPython(); setState("Resultado Python aplicado · " + n + " linha(s)"); verificar(); }
+        } catch (err) { mostrarResultado(err.message, false); saidas.erro = err.message; setState("Falha na execução", true); }
         finally { b.disabled = false; b.removeAttribute("aria-busy"); }
+      });
+      root.addEventListener("submit", (e) => {
+        if (e.target.id === "labGerarForm") { e.preventDefault(); gerarComIA(); }
+        if (e.target.id === "labDuvidaForm") { e.preventDefault(); perguntarIA(); }
       });
     }
   };
@@ -3445,6 +3779,7 @@ Object.assign(App, {
   PALETAS, DESENHOS, FUNDOS, CURSORES, LUZES, FONTES, CAMADAS, render, desenharIndice, normalizarMapa, limpar,
   aulaAtual: () => acharAula(S.rota),
   executarPython: (codigo, opcoes) => python.executar(codigo, opcoes),
+  achouEsperado, laboratorio,
   idAulaUnico(titulo) { const base = slug(titulo) || "aula"; let id = base, n = 2; while (acharAula(id)) id = base + "-" + n++; return id; },
   testes: { estatisticas, normalizarAjustes, conteudoValido, layoutMapa, quebrar, faixaCalor, matrizSkills, normalizarProgresso, normalizarStats, textoSeguro }
 });

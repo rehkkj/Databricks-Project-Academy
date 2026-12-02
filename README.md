@@ -65,8 +65,18 @@ As 36 questões objetivas da trilha têm o gabarito distribuído por igual entre
 No chat do Datrics, pedidos como `adicione 2 questões no módulo Delta Lake` ou `crie 3 questões no módulo 2` são direcionados ao módulo indicado. As questões são anexadas à aula atualmente aberta dentro desse módulo; se nenhuma aula desse módulo estiver aberta, são anexadas à primeira aula. Se o módulo ainda não tiver aulas, o sistema cria uma aula chamada **Questões adicionais** dentro do próprio módulo. O sistema não cria o módulo genérico **Questões geradas por IA** quando um módulo de destino foi identificado. Se o nome/número do módulo não puder ser identificado com segurança, o conteúdo não é alterado e o Datrics pede que o usuário esclareça o destino.
 
 
-## IDE prática de SQL e Python
+## Laboratório de dados sujos (SQL e Python)
 
-A página **Dados → Limpeza de dados** oferece uma missão prática com banco SQLite persistente durante a sessão, editor com realce de sintaxe e numeração de linhas, execução de SQL (SELECT/UPDATE/DELETE/INSERT), execução de Python/pandas em Web Worker isolado, visualização tabular dos resultados e aplicação explícita do DataFrame ao conjunto de dados. A apostila também inclui um desafio de Python com testes objetivos executáveis, além da avaliação opcional por IA.
+A página **Dados** virou um laboratório de **missões**. Você escolhe um banco de dados sujo (Pagamentos, Vendas da loja, Funcionários, Logs de acesso, Notas escolares ou Estoque) e um objetivo:
+
+* **Limpar + responder:** limpar a tabela e imprimir uma resposta (por exemplo, o maior valor pago do ano).
+* **Só responder:** limpar o suficiente para acertar uma pergunta de negócio.
+* **Só limpar:** deixar a tabela exatamente como a versão limpa.
+
+O **nome da tabela** aparece em destaque (com botão de copiar), junto com as colunas, nos cabeçalhos dos editores e nos códigos iniciais. Em SQL use `FROM <tabela>`; em Python use `rows`, `COLUNAS` e `TABELA`. O botão **Verificar objetivo** compara a tabela com a versão limpa (duplicatas, linhas inválidas, registros faltando, células fora do padrão) e procura a resposta esperada na saída do `print` ou do resultado SQL. Também há dica e resposta de referência.
+
+**Assistente do laboratório (IA restrita):** peça um tipo de banco e, se quiser, um objetivo; se você não pedir objetivo, a IA cria um. A solução de referência gerada pela IA é executada no navegador e só é aceita se produzir a tabela limpa e a resposta esperada. O assistente só cria bancos para este laboratório e responde dúvidas sobre eles; qualquer outro pedido é recusado (filtro local mais regras no prompt). Nesta página o Datrics geral fica oculto, e o botão “Conversar com o Datrics” leva ao assistente do laboratório. É preciso ter uma chave de IA cadastrada (IA → Criar questões); sem ela, os seis bancos locais continuam funcionando.
+
+**Execução Python:** o console mostra os `print` mesmo quando há erro ou teste falhando, e os erros indicam a linha do seu código. Nos desafios de código, cada teste aponta a condição que falhou e o que sua função devolveu.
 
 **Limite técnico importante:** o navegador executa SQLite e Python/pandas localmente; isso não é um cluster Apache Spark/Databricks real. PySpark distribuído exige conexão com um workspace e compute/SQL Warehouse. O editor usa CodeMirror por CDN e mantém fallback em textarea se a CDN estiver indisponível.
